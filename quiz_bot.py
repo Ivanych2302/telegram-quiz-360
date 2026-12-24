@@ -1,5 +1,7 @@
 import os
 import json
+import time
+import urllib.error
 import urllib.request
 import urllib.parse
 from difflib import SequenceMatcher
@@ -108,14 +110,30 @@ def generate_quiz(topic, used_list):
         },
     }).encode("utf-8")
 
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    last_err = None
+    data = None
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                wait_sec = 3 * (attempt + 1)
+                print(f"Gemini вернул {e.code}, повтор через {wait_sec} сек...")
+                time.sleep(wait_sec)
+                continue
+            raise
+
+    if data is None:
+        raise RuntimeError(f"Не удалось получить ответ от Gemini: {last_err}")
 
     raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
     quiz = json.loads(raw_text)
