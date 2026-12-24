@@ -1,10 +1,13 @@
+import io
 import os
 import json
 import time
+import textwrap
 import urllib.error
 import urllib.request
 import urllib.parse
 from difflib import SequenceMatcher
+from PIL import Image, ImageDraw, ImageFont
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -17,6 +20,21 @@ TOPICS = [
     "Кіно, музика, література та культура",
     "Природа, тварини та людина",
     "Спорт, їжа, побут і несподівані факти",
+]
+
+TOPIC_PALETTES = [
+    ((22, 33, 58), (64, 156, 255)),
+    ((18, 52, 46), (46, 204, 113)),
+    ((32, 24, 62), (155, 89, 255)),
+    ((64, 24, 42), (255, 107, 129)),
+    ((24, 54, 34), (130, 201, 30)),
+    ((62, 40, 20), (255, 169, 77)),
+]
+
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
 ]
 
 USED_FILE = "used_questions.txt"
@@ -154,6 +172,90 @@ def generate_quiz(topic, used_list):
     }
 
 
+def get_font(size):
+    for path in FONT_CANDIDATES:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size=size)
+    return ImageFont.load_default()
+
+
+def render_quiz_card(topic, topic_idx, question):
+    width, height = 1080, 608
+    bg_color, accent = TOPIC_PALETTES[topic_idx % len(TOPIC_PALETTES)]
+
+    img = Image.new("RGB", (width, height), bg_color)
+    draw = ImageDraw.Draw(img)
+
+    # Декоративные акценты по краям
+    draw.rounded_rectangle([32, 32, width - 32, height - 32], radius=28, outline=accent, width=3)
+    draw.rectangle([72, 76, 84, 118], fill=accent)
+
+    badge_font = get_font(26)
+    title_font = get_font(28)
+    question_font = get_font(40)
+    footer_font = get_font(24)
+
+    draw.text((104, 80), "ВІКТОРИНА ІНФО 360°", font=badge_font, fill=accent)
+
+    topic_lines = textwrap.wrap(topic.upper(), width=46)[:2]
+    draw.text((72, 142), " / ".join(topic_lines), font=title_font, fill=(215, 222, 235))
+
+    wrapped_q = textwrap.wrap(question, width=34)[:5]
+    y = 215
+    for line in wrapped_q:
+        draw.text((72, y), line, font=question_font, fill=(255, 255, 255))
+        y += 54
+
+    draw.line([(72, height - 92), (width - 72, height - 92)], fill=(70, 82, 105), width=2)
+    draw.text((72, height - 70), "@viktorina_info360", font=footer_font, fill=(180, 190, 210))
+    draw.text((width - 280, height - 70), "Обери відповідь нижче", font=footer_font, fill=accent)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def send_photo_message(img_bytes, caption=""):
+    boundary = "----QuizBotBoundary7MA4YWxkTrZu0gW"
+    parts = [
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
+            f"{CHAT_ID}\r\n"
+        ).encode("utf-8")
+    ]
+    if caption:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="caption"\r\n\r\n'
+                f"{caption[:1024]}\r\n"
+            ).encode("utf-8")
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="photo"; filename="quiz_card.png"\r\n'
+            f"Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8")
+        + img_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    req = urllib.request.Request(
+        url,
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+        if not res.get("ok"):
+            raise RuntimeError(f"Telegram sendPhoto error: {res}")
+
+
 def send_quiz_poll(quiz):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPoll"
     payload = {
@@ -178,16 +280,20 @@ def send_quiz_poll(quiz):
 def main():
     used_list = load_used_questions()
     topic_idx = load_topic_index()
+    with_photo = (len(used_list) % 2 == 1)
 
     for attempt in range(len(TOPICS)):
         current_idx = (topic_idx + attempt) % len(TOPICS)
         topic = TOPICS[current_idx]
         quiz = generate_quiz(topic, used_list)
         if not is_duplicate(quiz["question"], used_list):
+            if with_photo:
+                card_bytes = render_quiz_card(topic, current_idx, quiz["question"])
+                send_photo_message(card_bytes)
             send_quiz_poll(quiz)
             save_used_question(quiz["question"])
             save_topic_index(current_idx + 1)
-            print(f"Опубліковано вікторину [{topic}]: {quiz['question']}")
+            print(f"Опубліковано вікторину [{topic}] (card={with_photo}): {quiz['question']}")
             return
         print(f"Пропущено дубль питання: {quiz['question']}")
 
